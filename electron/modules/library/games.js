@@ -1703,6 +1703,7 @@ function registerGameHandlers() {
         if (isWindows || isLinux) {
           deleteGameShortcut(game);
           deleteStartMenuShortcut(game);
+          if (isLinux) require("./steamShortcuts").pruneDeadShortcuts();
         }
         // Saves live in the prefix or bottle, so they outlive the game unless asked
         if (options.deleteSaves) {

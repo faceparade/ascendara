@@ -259,12 +259,32 @@ function shortcutAppId(exe, name) {
   return (zlib.crc32(`${exe}${name}`) | 0x80000000) >>> 0;
 }
 
+// On Linux a card runs the game's .exe straight under Steam's Proton, so the
+// game doesn't live inside Ascendara. Null when the exe isn't known.
+const COMPAT_TOOL = "proton-cachyos-11.0-arm64";
+function directExecutable(game) {
+  if (!isLinux) return null;
+  try {
+    const { dir } = require("./games").findGameAssetDirectory(
+      game,
+      getSettingsManager().getSettings()
+    );
+    if (!dir) return null;
+    const info = fs.readJsonSync(path.join(dir, `${path.basename(dir)}.ascendara.json`));
+    return info.executable && fs.existsSync(info.executable) ? info.executable : null;
+  } catch {
+    return null;
+  }
+}
+
 function buildShortcut(game, iconPath) {
-  const target = launchTarget();
+  const direct = directExecutable(game);
+  const target = direct ? { exe: direct, args: [] } : launchTarget();
   const exe = quote(target.exe);
   const appId = shortcutAppId(exe, game);
   return {
     appId,
+    direct: Boolean(direct),
     entry: {
       appid: appId | 0,
       AppName: game,
@@ -272,7 +292,9 @@ function buildShortcut(game, iconPath) {
       StartDir: quote(path.dirname(target.exe)),
       icon: iconPath || "",
       ShortcutPath: "",
-      LaunchOptions: [...target.args.map(quote), quote(playLink(game))].join(" "),
+      LaunchOptions: direct
+        ? ""
+        : [...target.args.map(quote), quote(playLink(game))].join(" "),
       IsHidden: 0,
       AllowDesktopConfig: 1,
       AllowOverlay: 1,
@@ -295,6 +317,7 @@ function readShortcuts(file) {
 }
 
 function hasShortcutFor(shortcuts, game) {
+  if (Object.values(shortcuts).some(entry => entry?.AppName === game)) return true;
   const prefix = playLinkPrefix(game);
   return Object.values(shortcuts).some(
     entry =>
@@ -309,8 +332,14 @@ function hasShortcutFor(shortcuts, game) {
  * the 0..n-1 keys Steam expects
  */
 function mergeShortcuts(parsed, entries) {
+  // Drops our direct cards whose game was deleted (Ascendara's delete doesn't
+  // touch Steam); it runs whenever a restart is happening anyway
+  const stale = entry =>
+    Object.values(entry.tags || {}).includes(SHORTCUT_TAG) &&
+    !entry.LaunchOptions &&
+    !fs.existsSync(String(entry.Exe).replace(/^"|"$/g, ""));
   const list = Object.values(parsed.shortcuts).filter(
-    entry => entry && typeof entry === "object"
+    entry => entry && typeof entry === "object" && !stale(entry)
   );
   for (const { game, entry } of entries) {
     if (!hasShortcutFor(parsed.shortcuts, game)) list.push(entry);
@@ -407,33 +436,45 @@ async function waitFor(check, timeoutMs) {
 // Puts the staged file in place once Steam has exited, unless Steam changed
 // shortcuts.vdf meanwhile (the entries are then added again next time)
 const LINUX_HELPER = `#!/bin/sh
-staged="$1"; target="$2"; original="$3"; relaunch="$4"
+relaunch="$1"; shift
 i=0
 while pgrep -x steam >/dev/null 2>&1; do
   i=$((i + 1))
-  [ "$i" -gt 240 ] && { rm -f "$staged" "$original"; exit 1; }
+  [ "$i" -gt 240 ] && { while [ $# -gt 0 ]; do rm -f "$1" "$3"; shift 3; done; exit 1; }
   sleep 0.5
 done
-if [ -f "$original" ]; then
-  cmp -s "$original" "$target" || { rm -f "$staged" "$original"; exit 1; }
-elif [ -f "$target" ]; then
-  rm -f "$staged"; exit 1
-fi
-[ -f "$target" ] && cp -f "$target" "$target.ascendara.bak"
-mv -f "$staged" "$target"
-rm -f "$original"
+while [ $# -gt 0 ]; do
+  staged="$1"; target="$2"; original="$3"; shift 3
+  if [ "$original" = - ]; then :
+  elif [ -f "$original" ]; then
+    cmp -s "$original" "$target" || { rm -f "$staged" "$original"; continue; }
+  elif [ -f "$target" ]; then
+    rm -f "$staged"; continue
+  fi
+  [ -f "$target" ] && cp -f "$target" "$target.ascendara.bak"
+  mv -f "$staged" "$target"
+  rm -f "$original"
+done
 if [ -n "$relaunch" ]; then
   sleep 1
   sh -c "$relaunch" >/dev/null 2>&1 &
 fi
 `;
 
-function startLinuxHelper(file, parsed, root) {
+// Stages one file for the helper; returns its [staged, target, original] args
+function stageFile(file, content, noBaseline) {
   const staged = file + STAGED_SUFFIX;
   const original = file + ORIGINAL_SUFFIX;
-  fs.writeFileSync(staged, writeBinaryVdf(parsed));
+  fs.writeFileSync(staged, content);
+  if (noBaseline) return [staged, file, "-"];
   if (fs.existsSync(file)) fs.copyFileSync(file, original);
   else fs.removeSync(original);
+  return [staged, file, original];
+}
+
+function startLinuxHelper(file, content, root, compat) {
+  const files = stageFile(file, content);
+  if (compat) files.push(...stageFile(compat.file, compat.text, true));
 
   const script = path.join(os.tmpdir(), "ascendara-steam-shortcuts.sh");
   fs.writeFileSync(script, LINUX_HELPER, { mode: 0o755 });
@@ -442,7 +483,7 @@ function startLinuxHelper(file, parsed, root) {
     : isFlatpakSteam(root)
       ? "flatpak run com.valvesoftware.Steam"
       : "steam";
-  const args = ["/bin/sh", script, staged, file, original, relaunch];
+  const args = ["/bin/sh", script, relaunch, ...files];
 
   // A user service lives outside Steam's process tree, so shutting Steam
   // down (and Ascendara with it, in Game Mode) doesn't stop the helper
@@ -457,6 +498,31 @@ function startLinuxHelper(file, parsed, root) {
     console.warn("[SteamShortcuts] systemd-run unavailable:", error.message);
   }
   runDetached("setsid", args);
+}
+
+// Proton mapping for direct cards. Steam rewrites config.vdf on exit, so it's
+// swapped in with Steam down, like shortcuts.vdf. Null if nothing to add.
+function stageCompat(root, ids) {
+  const file = path.join(root, "config", "config.vdf");
+  if (!ids.length || !fs.existsSync(file)) return null;
+  const text = fs.readFileSync(file, "utf8");
+  const head = text.match(/"CompatToolMapping"\s*\{[^\n]*\n/);
+  const fresh = ids.filter(id => !text.includes(`"${id}"`));
+  if (!head || !fresh.length) return null;
+  const add = fresh
+    .map(id =>
+      [
+        `\t\t\t\t\t"${id}"`,
+        "\t\t\t\t\t{",
+        `\t\t\t\t\t\t"name"\t\t"${COMPAT_TOOL}"`,
+        '\t\t\t\t\t\t"config"\t\t""',
+        '\t\t\t\t\t\t"priority"\t\t"250"',
+        "\t\t\t\t\t}",
+      ].join("\n") + "\n"
+    )
+    .join("");
+  const at = head.index + head[0].length;
+  return { file, text: text.slice(0, at) + add + text.slice(at) };
 }
 
 /**
@@ -499,7 +565,8 @@ async function addGamesToSteam(games, { restartSteam = false } = {}) {
     const cover = writeArtwork(gridDir, appId, assetDir, game, settings);
     // Steam's icon field takes .png or .ico, so a .jpg cover leaves Ascendara's icon
     const icon = cover && cover.endsWith(".png") ? cover : "";
-    entries.push({ game, entry: buildShortcut(game, icon).entry });
+    const built = buildShortcut(game, icon);
+    entries.push({ game, entry: built.entry, direct: built.direct, appId: built.appId });
     added.push(game);
   }
   if (!entries.length) return { success: true, added, skipped, restarting: false };
@@ -512,11 +579,14 @@ async function addGamesToSteam(games, { restartSteam = false } = {}) {
   try {
     if (!running) {
       writeShortcutsFile(file, mergeShortcuts(parsed, entries));
+      const compat = isLinux && stageCompat(root, entries.filter(e => e.direct).map(e => e.appId));
+      if (compat) fs.writeFileSync(compat.file, compat.text);
       return { success: true, added, skipped, restarting: false };
     }
 
     if (isLinux) {
-      startLinuxHelper(file, mergeShortcuts(parsed, entries), root);
+      const compat = stageCompat(root, entries.filter(e => e.direct).map(e => e.appId));
+      startLinuxHelper(file, writeBinaryVdf(mergeShortcuts(parsed, entries)), root, compat);
       const [command, args] = steamCommand(root, ["-shutdown"]);
       runDetached(command, args);
       return { success: true, added, skipped, restarting: true, gameMode: isGameMode() };
@@ -536,6 +606,25 @@ async function addGamesToSteam(games, { restartSteam = false } = {}) {
   } catch (error) {
     console.error("[SteamShortcuts] Could not add shortcuts:", error);
     return { success: false, error: "write-failed" };
+  }
+}
+
+/**
+ * After a game is deleted: drop its dead direct card. Only when Steam is down
+ * (it rewrites the file on exit); otherwise the next restart-time merge prunes it.
+ */
+function pruneDeadShortcuts() {
+  try {
+    const root = getSteamRoot();
+    const userDir = root && getSteamUserDir(root);
+    if (!userDir || isSteamRunning()) return;
+    const file = path.join(userDir, "config", "shortcuts.vdf");
+    const parsed = readShortcuts(file);
+    const before = Object.keys(parsed.shortcuts).length;
+    mergeShortcuts(parsed, []);
+    if (Object.keys(parsed.shortcuts).length !== before) writeShortcutsFile(file, parsed);
+  } catch (error) {
+    console.warn("[SteamShortcuts] prune failed:", error.message);
   }
 }
 
@@ -577,6 +666,7 @@ function registerSteamShortcutHandlers() {
 }
 
 module.exports = {
+  pruneDeadShortcuts,
   registerSteamShortcutHandlers,
   addGamesToSteam,
   getGamesInSteam,
