@@ -336,7 +336,7 @@ function mergeShortcuts(parsed, entries) {
   // touch Steam); it runs whenever a restart is happening anyway
   const stale = entry =>
     Object.values(entry.tags || {}).includes(SHORTCUT_TAG) &&
-    !entry.LaunchOptions &&
+    !String(entry.LaunchOptions || "").includes("ascendara://") &&
     !fs.existsSync(String(entry.Exe).replace(/^"|"$/g, ""));
   const list = Object.values(parsed.shortcuts).filter(
     entry => entry && typeof entry === "object" && !stale(entry)
