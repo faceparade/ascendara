@@ -33,7 +33,7 @@ def validate_native_binary(path, platform):
             if pe != b'PE\x00\x00\x64\x86':
                 raise RuntimeError(f'Expected Windows x64 executable: {path}')
         elif platform == 'linux':
-            if header[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', header, 18)[0] != 62:
+            if header[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', header, 18)[0] not in (62, 183):
                 raise RuntimeError(f'Expected Linux x64 ELF executable: {path}')
 
 
