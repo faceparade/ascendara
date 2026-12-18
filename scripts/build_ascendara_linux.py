@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # This script is used to build Ascendara for Linux distribution as AppImage
 
-import os
+import os, platform
 import subprocess
 import shutil
 import sys
@@ -330,6 +330,8 @@ def generate_build_signature():
         print(f"Build signature generation failed with error: {e}")
         return False
 
+ARCH_FLAG = '--arm64' if platform.machine() in ('aarch64', 'arm64') else '--x64'
+
 def build_appimage():
     """Build the AppImage using electron-builder"""
     validate_resources("linux")
@@ -338,7 +340,7 @@ def build_appimage():
     # Build specifically for Linux AppImage
     command = [
         'yarn', 'electron-builder', 
-        '--linux', 
+        '--linux', ARCH_FLAG,
         '--config.extraMetadata.main=electron/app.js', '--publish', 'never'
     ]
     
